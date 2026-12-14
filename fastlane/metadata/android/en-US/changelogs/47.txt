@@ -1,0 +1,2 @@
+- fix: self-heal duplicate target events on moved occurrences
+- chore: update openspec
