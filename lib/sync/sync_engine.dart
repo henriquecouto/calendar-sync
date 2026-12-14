@@ -7,6 +7,10 @@ import 'mapping_database.dart';
 
 const _syncMarker = '\u{1F503} Automatically created by CalSync';
 
+/// How far into the past the target sweep looks for unmapped sync-created
+/// events (adapter-restored phantoms, failed update deletes, race losers).
+const sweepLookback = Duration(days: 30);
+
 String buildDescription(
   String originalTitle,
   String? sourceDescription,
@@ -50,6 +54,12 @@ class ToCreateEntry {
   final DateTime projectedEnd;
   final bool projectedAllDay;
 
+  /// Set when this creation repairs a mapping whose target event no longer
+  /// exists: the dead target's ID, removed from the created-events table
+  /// after the replacement is created (the mapping row itself is replaced
+  /// via the UNIQUE constraint).
+  final String? staleCreatedEventId;
+
   const ToCreateEntry({
     required this.sourceEvent,
     this.sourceInstanceId,
@@ -58,6 +68,7 @@ class ToCreateEntry {
     required this.projectedStart,
     required this.projectedEnd,
     this.projectedAllDay = false,
+    this.staleCreatedEventId,
   });
 }
 
@@ -89,39 +100,56 @@ class SyncEngine {
     bool copyLocation = false,
     bool omitSourceTitle = false,
   }) async {
-    final plan = await _classify(
-      profileId: profileId,
-      sourceCalendarId: sourceCalendarId,
-      targetCalendarId: targetCalendarId,
-      syncEventName: syncEventName,
-      syncWindowDays: syncWindowDays,
-      copyDescription: copyDescription,
-      omitSourceTitle: omitSourceTitle,
-    );
-
-
-    if (plan.errors.isNotEmpty) {
+    // Serialize per-profile cycles across all entry points (manual,
+    // periodic, reactive). A contended run skips the cycle; a stale lock
+    // (killed run) is forced by the lock itself.
+    final lockAcquired = await _mappingDb.acquireLock(profileId);
+    if (!lockAcquired) {
       return SyncResult(
         synced: UnmodifiableListView([]),
         skipped: UnmodifiableListView([]),
         deleted: UnmodifiableListView([]),
         updated: UnmodifiableListView([]),
-        errors: UnmodifiableListView(plan.errors),
+        errors: UnmodifiableListView([]),
       );
     }
 
-    final result = await _execute(
-      plan: plan,
-      profileId: profileId,
-      sourceCalendarId: sourceCalendarId,
-      targetCalendarId: targetCalendarId,
-      syncEventName: syncEventName,
-      copyDescription: copyDescription,
-      copyLocation: copyLocation,
-      omitSourceTitle: omitSourceTitle,
-    );
+    try {
+      final plan = await _classify(
+        profileId: profileId,
+        sourceCalendarId: sourceCalendarId,
+        targetCalendarId: targetCalendarId,
+        syncEventName: syncEventName,
+        syncWindowDays: syncWindowDays,
+        copyDescription: copyDescription,
+        omitSourceTitle: omitSourceTitle,
+      );
 
-    return result;
+      if (plan.errors.isNotEmpty) {
+        return SyncResult(
+          synced: UnmodifiableListView([]),
+          skipped: UnmodifiableListView([]),
+          deleted: UnmodifiableListView([]),
+          updated: UnmodifiableListView([]),
+          errors: UnmodifiableListView(plan.errors),
+        );
+      }
+
+      final result = await _execute(
+        plan: plan,
+        profileId: profileId,
+        sourceCalendarId: sourceCalendarId,
+        targetCalendarId: targetCalendarId,
+        syncEventName: syncEventName,
+        copyDescription: copyDescription,
+        copyLocation: copyLocation,
+        omitSourceTitle: omitSourceTitle,
+      );
+
+      return result;
+    } finally {
+      await _mappingDb.releaseLock(profileId);
+    }
   }
 
   Future<SyncPlan> runDryRun({
@@ -309,6 +337,14 @@ class SyncEngine {
         omitSourceTitle: omitSourceTitle,
       );
     }
+
+    await _classifyTargetSweep(
+      targetCalendarId: targetCalendarId,
+      syncWindowDays: syncWindowDays,
+      toDelete: toDelete,
+      errors: errors,
+    );
+
     return SyncPlan(
       toCreate: toCreate,
       toUpdate: toUpdate,
@@ -316,6 +352,54 @@ class SyncEngine {
       toDelete: toDelete,
       errors: errors,
     );
+  }
+
+  /// Target garbage collection: lists the target calendar (sweep lookback
+  /// through the sync window) and classifies events that carry the sync
+  /// marker but are referenced by no mapping row of any profile. These are
+  /// leftovers of transient failures — adapter-restored phantoms under
+  /// fresh event IDs, failed update deletions, concurrent-run losers —
+  /// and are swept so every failure converges on the next cycle. The
+  /// listing happens before this cycle's own creations exist, so
+  /// same-cycle creations are never swept.
+  Future<void> _classifyTargetSweep({
+    required String targetCalendarId,
+    required int syncWindowDays,
+    required List<Map<String, Object?>> toDelete,
+    required List<String> errors,
+  }) async {
+    try {
+      final targetEvents = await _calendarService.listEvents(
+        targetCalendarId,
+        start: DateTime.now().subtract(sweepLookback),
+        end: DateTime.now().add(Duration(days: syncWindowDays)),
+      );
+
+      final referencedIds = (await _mappingDb.listMappingsForTarget(
+        targetCalendarId,
+      ))
+          .map((m) => m['target_event_id'] as String?)
+          .whereType<String>()
+          .toSet();
+
+      for (final event in targetEvents) {
+        if (referencedIds.contains(event.eventId)) {
+          continue;
+        }
+        final description = event.description;
+        if (description == null || !description.contains(_syncMarker)) {
+          continue;
+        }
+        toDelete.add({
+          'sweep': true,
+          'source_event_id': event.eventId,
+          'target_event_id': event.eventId,
+          'target_calendar_id': targetCalendarId,
+        });
+      }
+    } catch (e) {
+      errors.add('target sweep: $e');
+    }
   }
 
   Future<void> _classifySingle({
@@ -376,7 +460,22 @@ class SyncEngine {
         );
 
         if (targetEvent == null) {
-          toSkip.add(event);
+          // Repair: the mapped target event is gone — deleted manually,
+          // replaced by an adapter under a new event ID, or lost to a run
+          // that died between deleting and recreating. Re-create the
+          // target so the mirror converges instead of silently skipping.
+          // The mapping row is swapped by the insert's UNIQUE conflict
+          // resolution in the execute phase.
+          toCreate.add(ToCreateEntry(
+            sourceEvent: event,
+            sourceInstanceId: sourceInstanceId,
+            projectedTitle: syncEventName.isEmpty ? event.title : syncEventName,
+            projectedDescription: event.title,
+            projectedStart: event.startDate,
+            projectedEnd: event.endDate,
+            projectedAllDay: event.isAllDay,
+            staleCreatedEventId: targetEventId,
+          ));
           return;
         }
 
@@ -435,7 +534,10 @@ class SyncEngine {
     final errors = <String>[];
 
     for (final entry in plan.toDelete) {
-      final mappingId = entry['id'] as int;
+      // Mapping orphans carry a mapping row id; sweep entries have none —
+      // there is no mapping to remove, only the event and any stale
+      // created-events row.
+      final mappingId = entry['id'] as int?;
       final sourceEventId = entry['source_event_id'] as String;
       final targetEventId = entry['target_event_id'] as String;
       final targetCalId = entry['target_calendar_id'] as String;
@@ -448,7 +550,9 @@ class SyncEngine {
           continue;
         }
 
-        await _mappingDb.deleteMapping(mappingId);
+        if (mappingId != null) {
+          await _mappingDb.deleteMapping(mappingId);
+        }
         await _mappingDb.deleteCreatedEvent(targetCalId, targetEventId);
         deleted.add(sourceEventId);
       } catch (e) {
@@ -481,6 +585,15 @@ class SyncEngine {
           continue;
         }
 
+        // Repair creations swap a stale created-events entry for the dead
+        // target; plain creations have no stale ID.
+        if (entry.staleCreatedEventId != null) {
+          await _mappingDb.deleteCreatedEvent(
+            targetCalendarId,
+            entry.staleCreatedEventId!,
+          );
+        }
+
         await _mappingDb.insertMapping(
           profileId: profileId,
           sourceCalendarId: sourceCalendarId,
@@ -511,6 +624,20 @@ class SyncEngine {
       final sourceInstanceId = mapping['source_instance_id'] as String?;
 
       try {
+        // Delete the old target first: a failed deletion defers the
+        // replacement to the next cycle (the old mapping stands, nothing
+        // is duplicated), and a crash between the two steps is repaired by
+        // the missing-target path on the next cycle.
+        final deleteResult =
+            await _calendarService.deleteEvent(targetEventId);
+
+        if (!deleteResult.success) {
+          errors.add('$eventId: failed to delete old target event');
+          continue;
+        }
+
+        await _mappingDb.deleteCreatedEvent(targetCalId, targetEventId);
+
         final newTargetEventId = await _calendarService.createEvent(
           targetCalId,
           entry.projectedTitle,
@@ -530,13 +657,6 @@ class SyncEngine {
           errors.add('$eventId: failed to create replacement');
           continue;
         }
-
-        await _calendarService.deleteEvent(targetEventId).then((result) {
-          if (!result.success) {
-            errors.add('$eventId: failed to delete old target event');
-          }
-        });
-        await _mappingDb.deleteCreatedEvent(targetCalId, targetEventId);
 
         await _mappingDb.insertMapping(
           profileId: profileId,

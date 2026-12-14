@@ -258,10 +258,13 @@ class _DryRunScreenState extends State<DryRunScreen> {
           ...plan.toDelete.map((mapping) {
             final sourceEventId =
                 mapping['source_event_id'] as String? ?? '?';
+            final isSweep = mapping['sweep'] == true;
             return SyncPlanCard(
               type: SyncPlanEntryType.delete,
-              title: 'Source event removed',
-              subtitle: 'Source ID: $sourceEventId',
+              title: isSweep ? 'Untracked synced event' : 'Source event removed',
+              subtitle: isSweep
+                  ? 'Event ID: $sourceEventId'
+                  : 'Source ID: $sourceEventId',
               detail: 'Target event would be deleted',
             );
           }),

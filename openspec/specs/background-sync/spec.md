@@ -74,11 +74,28 @@ The system SHALL handle errors during any background sync path gracefully. An er
 - **THEN** the sync callback returns immediately without crashing or retrying
 
 ### Requirement: Background sync coexists with manual sync
-Manual "Sync All" and background sync SHALL coexist without conflicts. Both use the same idempotent sync engine.
+
+Manual "Sync All", the periodic fallback task, and the reactive calendar-change task SHALL coexist without conflicts. Every sync entry point SHALL acquire a per-profile persisted lock before executing that profile's cycle; a run that cannot acquire it SHALL skip the cycle, a lock held longer than a staleness timeout SHALL be treated as abandoned and may be forced, and a completed run SHALL release its lock.
 
 #### Scenario: Concurrent manual and background sync
-- **WHEN** the user presses "Sync All" while a background sync cycle is in progress
-- **THEN** both operations complete independently — the mapping table's per-profile UNIQUE constraints prevent duplicates
+
+- **WHEN** the user presses "Sync All" while a background sync cycle is in progress for the same profile
+- **THEN** the later run skips that profile's cycle instead of executing concurrently, and the next cycle processes any missed changes
+
+#### Scenario: Reactive and periodic runs contend
+
+- **WHEN** the reactive task fires while the periodic fallback task is mid-cycle for the same profile
+- **THEN** the later task skips that profile and the earlier run's committed mappings stand
+
+#### Scenario: Stale lock after a killed run
+
+- **WHEN** a run is killed before releasing its per-profile lock
+- **THEN** the next run treats the lock as abandoned once its age exceeds the staleness timeout and proceeds with the cycle
+
+#### Scenario: Lock released on completion
+
+- **WHEN** a run finishes its cycle for a profile
+- **THEN** the lock is released so subsequent runs can proceed immediately
 
 ### Requirement: Show notification on sync activity
 The system SHALL display a local Android "Syncing calendars..." ongoing notification when a reactive background sync is triggered by a calendar change. The notification SHALL be dismissed when the sync completes for all profiles. Sync results SHALL NOT appear in the notification — users view results in the sync history screen. Periodic fallback syncs SHALL NOT display a notification. The progress notification SHALL NOT appear for sync skipped due to all profiles disabled, missing permissions, or all profiles unconfigured.

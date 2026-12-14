@@ -2,8 +2,10 @@ import 'package:flutter/services.dart';
 import 'package:device_calendar_plus/device_calendar_plus.dart';
 
 class CalendarService {
-  final DeviceCalendar _plugin = DeviceCalendar.instance;
+  final DeviceCalendar _plugin;
   static const _channel = MethodChannel('calsync/calendar');
+
+  CalendarService({DeviceCalendar? plugin}) : _plugin = plugin ?? DeviceCalendar.instance;
 
   Future<List<Calendar>> listCalendars() async {
     try {
@@ -13,12 +15,17 @@ class CalendarService {
     }
   }
 
-  Future<List<Event>> listEvents(String calendarId, {DateTime? end}) async {
+  Future<List<Event>> listEvents(
+    String calendarId, {
+    DateTime? start,
+    DateTime? end,
+  }) async {
     final now = DateTime.now();
+    final startDate = start ?? now;
     final endDate = end ?? now.add(const Duration(days: 30));
     try {
       return await _plugin.listEvents(
-        now,
+        startDate,
         endDate,
         calendarIds: [calendarId],
       );

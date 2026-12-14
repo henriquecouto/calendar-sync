@@ -25,7 +25,7 @@ class DatabaseProvider {
     final path = join(dbPath, name);
     final db = await openDatabase(
       path,
-      version: 9,
+      version: 10,
       singleInstance: false,
       onConfigure: (db) async {
         await db.rawQuery('PRAGMA journal_mode=WAL');
@@ -77,6 +77,12 @@ class DatabaseProvider {
             calendar_id TEXT NOT NULL,
             event_id TEXT NOT NULL,
             UNIQUE(calendar_id, event_id)
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE sync_locks (
+            profile_id TEXT PRIMARY KEY,
+            acquired_at TEXT NOT NULL
           )
         ''');
       },
@@ -172,6 +178,14 @@ class DatabaseProvider {
           ''');
           await db.execute('DROP TABLE sync_mappings');
           await db.execute('ALTER TABLE sync_mappings_new RENAME TO sync_mappings');
+        }
+        if (oldVersion < 10) {
+          await db.execute('''
+            CREATE TABLE IF NOT EXISTS sync_locks (
+              profile_id TEXT PRIMARY KEY,
+              acquired_at TEXT NOT NULL
+            )
+          ''');
         }
       },
     );

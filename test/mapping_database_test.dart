@@ -15,6 +15,7 @@ void main() {
 
     await db.delete('sync_status');
     await db.delete('sync_mappings');
+    await db.delete('sync_locks');
   });
 
   group('Status history', () {
@@ -166,6 +167,72 @@ void main() {
         await mappingDb.isEventSynced('prof-1', 'cal-a', 'src-1'),
         isTrue,
       );
+    });
+  });
+
+  group('Profile locks', () {
+    test('fresh lock blocks a second acquire and release clears it', () async {
+      expect(await mappingDb.acquireLock('prof-1'), isTrue);
+      expect(await mappingDb.acquireLock('prof-1'), isFalse);
+
+      await mappingDb.releaseLock('prof-1');
+      expect(await mappingDb.acquireLock('prof-1'), isTrue);
+    });
+
+    test('locks are per-profile', () async {
+      await mappingDb.acquireLock('prof-1');
+
+      expect(await mappingDb.acquireLock('prof-2'), isTrue);
+    });
+
+    test('stale lock is treated as abandoned and forced', () async {
+      await db.insert('sync_locks', {
+        'profile_id': 'prof-1',
+        'acquired_at': DateTime(2020, 1, 1).toIso8601String(),
+      });
+
+      expect(await mappingDb.acquireLock('prof-1'), isTrue);
+    });
+
+    test('unparseable timestamp is treated as stale and forced', () async {
+      await db.insert('sync_locks', {
+        'profile_id': 'prof-1',
+        'acquired_at': 'not-a-date',
+      });
+
+      expect(await mappingDb.acquireLock('prof-1'), isTrue);
+    });
+  });
+
+  group('Mappings by target calendar', () {
+    Future<void> insertIntoTarget(String profileId, String targetEventId,
+        {required String targetCalendarId}) async {
+      await mappingDb.insertMapping(
+        profileId: profileId,
+        sourceCalendarId: 'cal-a',
+        sourceEventId: 'src-$targetEventId',
+        targetCalendarId: targetCalendarId,
+        targetEventId: targetEventId,
+        syncedAt: '2026-12-14T10:00:00',
+      );
+    }
+
+    test('returns mapping rows from all profiles targeting the calendar',
+        () async {
+      await insertIntoTarget('prof-1', 'tgt-1', targetCalendarId: 'cal-b');
+      await insertIntoTarget('prof-2', 'tgt-2', targetCalendarId: 'cal-b');
+      await insertIntoTarget('prof-1', 'tgt-3', targetCalendarId: 'cal-c');
+
+      final rows = await mappingDb.listMappingsForTarget('cal-b');
+      expect(rows, hasLength(2));
+      expect(
+        rows.map((r) => r['profile_id']).toSet(),
+        {'prof-1', 'prof-2'},
+      );
+    });
+
+    test('empty result for a calendar with no mappings', () async {
+      expect(await mappingDb.listMappingsForTarget('cal-none'), isEmpty);
     });
   });
 }

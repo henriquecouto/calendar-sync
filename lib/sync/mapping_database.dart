@@ -27,6 +27,14 @@ class MappingDatabase {
   static const _ceCalendarId = 'calendar_id';
   static const _ceEventId = 'event_id';
 
+  static const _locksTable = 'sync_locks';
+  static const _lockProfileId = 'profile_id';
+  static const _lockAcquiredAt = 'acquired_at';
+
+  /// A lock older than this is treated as abandoned (killed run) and may
+  /// be forced by the next sync run.
+  static const lockStaleness = Duration(minutes: 10);
+
   final DatabaseProvider _dbProvider;
 
   MappingDatabase() : _dbProvider = DatabaseProvider();
@@ -224,6 +232,59 @@ class MappingDatabase {
       _tableName,
       where: '$_columnProfileId = ?',
       whereArgs: [profileId],
+    );
+  }
+
+  /// Tries to take the sync lock for [profileId]. Returns true when the
+  /// caller may run the profile's sync cycle, false when a fresh lock is
+  /// held by another run (foreground, periodic, or reactive). A lock older
+  /// than [lockStaleness] is treated as abandoned and is forced.
+  Future<bool> acquireLock(String profileId) async {
+    final db = await database;
+    final now = DateTime.now();
+    final existing = await db.query(
+      _locksTable,
+      where: '$_lockProfileId = ?',
+      whereArgs: [profileId],
+      limit: 1,
+    );
+    if (existing.isNotEmpty) {
+      final acquiredAt =
+          DateTime.tryParse(existing.first[_lockAcquiredAt] as String? ?? '');
+      if (acquiredAt != null && now.difference(acquiredAt) < lockStaleness) {
+        return false;
+      }
+    }
+    await db.insert(
+      _locksTable,
+      {_lockProfileId: profileId, _lockAcquiredAt: now.toIso8601String()},
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+    return true;
+  }
+
+  /// Releases the sync lock for [profileId] after a run completes (or
+  /// fails) so subsequent runs can proceed immediately.
+  Future<void> releaseLock(String profileId) async {
+    final db = await database;
+    await db.delete(
+      _locksTable,
+      where: '$_lockProfileId = ?',
+      whereArgs: [profileId],
+    );
+  }
+
+  /// All mapping rows — across every profile — whose target calendar is
+  /// [targetCalendarId]. The target sweep uses this to keep any event that
+  /// any profile still maps, including bidirectional setups.
+  Future<List<Map<String, Object?>>> listMappingsForTarget(
+    String targetCalendarId,
+  ) async {
+    final db = await database;
+    return db.query(
+      _tableName,
+      where: '$_columnTargetCalendarId = ?',
+      whereArgs: [targetCalendarId],
     );
   }
 }
