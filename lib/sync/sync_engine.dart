@@ -258,10 +258,18 @@ class SyncEngine {
     final errors = <String>[];
     final processedIds = <String>{};
 
-    final sourceEvents = await _calendarService.listEvents(
+    // Canceled instances are deleted-occurrence exceptions. The Android
+    // provider still lists them (same instanceId as the original slot), so
+    // they must be treated as absent: a canceled occurrence is neither
+    // classified nor counted as live when resolving mappings. Otherwise its
+    // mapping looks alive, the occurrence is skipped, and the target event
+    // is never removed. Tentative/confirmed/none remain real occurrences.
+    final sourceEvents = (await _calendarService.listEvents(
       sourceCalendarId,
       end: DateTime.now().add(Duration(days: syncWindowDays)),
-    );
+    ))
+        .where((e) => e.status != EventStatus.canceled)
+        .toList();
 
     final mappings = await _mappingDb.listMappingsForCalendar(
       profileId,

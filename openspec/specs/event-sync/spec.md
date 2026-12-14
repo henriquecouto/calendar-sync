@@ -295,7 +295,7 @@ After successfully creating a target event, the system SHALL insert a row into t
 - **THEN** the mapping row is removed after the target event is deleted
 
 ### Requirement: Run full sync cycle
-The system SHALL execute a sync cycle for a given profile: list source events from now to now plus the profile's configured sync window, query the mapping table filtered by profile ID and source calendar, and classify each listed source event individually by its (source_event_id, source_instance_id) pair. For each mapped source event absent from the listing, the system SHALL resolve the orphan based on the mapping's kind and the target event's end time. If the mapping has a non-null `source_instance_id` (occurrence of a recurring series) and the target event's end time is already in the past, the system SHALL keep the target event and its mapping — past occurrences are never touched. If the mapping has a non-null `source_instance_id` and the target event's end time is still in the future, the system SHALL fetch the series master by `source_event_id`: if the master exists, the occurrence was moved or deleted as an exception, and the system SHALL delete the target event and remove its mapping; if the master is gone, the whole series was deleted, and the system SHALL delete the target event and remove its mapping. If the mapping has a null `source_instance_id` (non-recurring event), the system SHALL check the target event's end time against a 7-day threshold: if the target event's end time is more than 7 days in the past, the system SHALL keep it; otherwise the system SHALL fetch the source event by ID — if found, re-classify it (update/create path); if not found, delete the target event and remove its mapping. The system SHALL create target events for unmapped source events, update target events for already-synced source events whose fields changed, and record new mappings with the profile ID. Occurrences of recurring series SHALL be classified directly; the series master is fetched only during orphan resolution, never to create a recurring target event.
+The system SHALL execute a sync cycle for a given profile: list source events from now to now plus the profile's configured sync window, query the mapping table filtered by profile ID and source calendar, and classify each listed source event individually by its (source_event_id, source_instance_id) pair. Source events whose status is canceled SHALL be excluded from the listing before classification: they SHALL NOT be classified and SHALL NOT count as live when resolving mappings. For each mapped source event absent from the listing, the system SHALL resolve the orphan based on the mapping's kind and the target event's end time. If the mapping has a non-null `source_instance_id` (occurrence of a recurring series) and the target event's end time is already in the past, the system SHALL keep the target event and its mapping — past occurrences are never touched. If the mapping has a non-null `source_instance_id` and the target event's end time is still in the future, the system SHALL fetch the series master by `source_event_id`: if the master exists, the occurrence was moved or deleted as an exception, and the system SHALL delete the target event and remove its mapping; if the master is gone, the whole series was deleted, and the system SHALL delete the target event and remove its mapping. If the mapping has a null `source_instance_id` (non-recurring event), the system SHALL check the target event's end time against a 7-day threshold: if the target event's end time is more than 7 days in the past, the system SHALL keep it; otherwise the system SHALL fetch the source event by ID — if found, re-classify it (update/create path); if not found, delete the target event and remove its mapping. The system SHALL create target events for unmapped source events, update target events for already-synced source events whose fields changed, and record new mappings with the profile ID. Occurrences of recurring series SHALL be classified directly; the series master is fetched only during orphan resolution, never to create a recurring target event.
 
 #### Scenario: Full sync with new events
 - **WHEN** the source calendar has 3 events and none are in the mapping table
@@ -388,6 +388,19 @@ The system SHALL execute a sync cycle for a given profile: list source events fr
 - **THEN** the source listing SHALL cover from now to now+90 days
 - **AND** occurrences within that horizon SHALL be classified
 
+#### Scenario: Canceled occurrence with a mapping is deleted from the target
+- **WHEN** the source listing returns an occurrence whose status is canceled (a deleted-occurrence exception) and a mapping exists for its (source_event_id, source_instance_id)
+- **AND** the mapped target event's end time is in the future
+- **THEN** the occurrence SHALL NOT be classified as skipped
+- **AND** its mapping SHALL resolve as an orphan, deleting the target event and removing the mapping
+
+#### Scenario: Canceled occurrence without a mapping creates nothing
+- **WHEN** the source listing returns an occurrence whose status is canceled and no mapping exists for it
+- **THEN** no target event SHALL be created for it
+
+#### Scenario: Canceled past occurrence is kept
+- **WHEN** the source listing returns a canceled occurrence and its mapped target event has already ended
+- **THEN** the target event and its mapping SHALL be kept, like any past occurrence
 ### Requirement: Manual sync gated on sync enabled
 The system SHALL disable the "Sync Now" button and prevent manual sync execution when sync is disabled. When sync is re-enabled, the button SHALL become active again but SHALL NOT automatically trigger a sync.
 

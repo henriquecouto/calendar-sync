@@ -1555,7 +1555,7 @@ void main() {
     final end = DateTime.utc(2026, 6, 23, 15, 0);
 
     Event occurrence(String id, String instanceId,
-        {DateTime? startDate, DateTime? endDate}) {
+        {DateTime? startDate, DateTime? endDate, EventStatus status = EventStatus.none}) {
       return Event(
         eventId: id,
         instanceId: instanceId,
@@ -1567,7 +1567,7 @@ void main() {
         isRecurring: true,
         recurrenceRule: null,
         availability: EventAvailability.busy,
-        status: EventStatus.none,
+        status: status,
       );
     }
 
@@ -1586,6 +1586,127 @@ void main() {
         isRecurring: false,
       );
     }
+
+    test('canceled future occurrence with a mapping deletes its target',
+        () async {
+      // Deleting one occurrence creates a canceled exception that the
+      // provider still lists with the original instanceId. It must not
+      // count as live, or the mapping (and target) survive forever.
+      final canceled =
+          occurrence('src-1', 'src-1@t1', status: EventStatus.canceled);
+
+      when(() => calendarService.listEvents(sourceCalId, end: any(named: 'end')))
+          .thenAnswer((_) async => [canceled]);
+      when(() => mappingDb.listMappingsForCalendar(profileId, sourceCalId))
+          .thenAnswer((_) async => [
+                {
+                  'id': 1,
+                  'source_event_id': 'src-1',
+                  'source_instance_id': 'src-1@t1',
+                  'target_event_id': 'tgt-1',
+                  'target_calendar_id': targetCalId,
+                },
+              ]);
+      when(() => calendarService.getEvent('tgt-1'))
+          .thenAnswer((_) async => targetEvent('tgt-1'));
+      when(() => calendarService.getEvent('src-1'))
+          .thenAnswer((_) async => occurrence('src-1', 'src-1'));
+
+      final plan = await engine.runDryRun(
+        profileId: profileId,
+        sourceCalendarId: sourceCalId,
+        targetCalendarId: targetCalId,
+        syncEventName: syncName,
+      );
+
+      expect(plan.toSkip, isEmpty);
+      expect(plan.toDelete, hasLength(1));
+      expect(plan.toDelete.first['source_instance_id'], 'src-1@t1');
+    });
+
+    test('canceled occurrence without a mapping creates nothing', () async {
+      final canceled =
+          occurrence('src-1', 'src-1@t1', status: EventStatus.canceled);
+
+      when(() => calendarService.listEvents(sourceCalId, end: any(named: 'end')))
+          .thenAnswer((_) async => [canceled]);
+      when(() => mappingDb.listMappingsForCalendar(profileId, sourceCalId))
+          .thenAnswer((_) async => []);
+
+      final plan = await engine.runDryRun(
+        profileId: profileId,
+        sourceCalendarId: sourceCalId,
+        targetCalendarId: targetCalId,
+        syncEventName: syncName,
+      );
+
+      expect(plan.toCreate, isEmpty);
+      expect(plan.toSkip, isEmpty);
+    });
+
+    test('canceled past occurrence is kept', () async {
+      final canceled =
+          occurrence('src-1', 'src-1@t1', status: EventStatus.canceled);
+
+      when(() => calendarService.listEvents(sourceCalId, end: any(named: 'end')))
+          .thenAnswer((_) async => [canceled]);
+      when(() => mappingDb.listMappingsForCalendar(profileId, sourceCalId))
+          .thenAnswer((_) async => [
+                {
+                  'id': 1,
+                  'source_event_id': 'src-1',
+                  'source_instance_id': 'src-1@t1',
+                  'target_event_id': 'tgt-1',
+                  'target_calendar_id': targetCalId,
+                },
+              ]);
+      when(() => calendarService.getEvent('tgt-1'))
+          .thenAnswer((_) async => targetEvent('tgt-1', endDate: oldEnd));
+
+      final plan = await engine.runDryRun(
+        profileId: profileId,
+        sourceCalendarId: sourceCalId,
+        targetCalendarId: targetCalId,
+        syncEventName: syncName,
+      );
+
+      expect(plan.toDelete, isEmpty);
+    });
+
+    test('tentative, confirmed and none statuses remain real occurrences',
+        () async {
+      for (final status in [
+        EventStatus.tentative,
+        EventStatus.confirmed,
+        EventStatus.none,
+      ]) {
+        final srcEvent =
+            occurrence('src-1', 'src-1@t1', status: status);
+
+        when(() => calendarService.listEvents(sourceCalId,
+                end: any(named: 'end')))
+            .thenAnswer((_) async => [srcEvent]);
+        when(() => mappingDb.listMappingsForCalendar(profileId, sourceCalId))
+            .thenAnswer((_) async => []);
+        when(() => mappingDb.isEventCreatedBySync(sourceCalId, 'src-1'))
+            .thenAnswer((_) async => false);
+        when(() => mappingDb.isEventSynced(
+          profileId,
+          sourceCalId,
+          'src-1',
+          sourceInstanceId: any(named: 'sourceInstanceId'),
+        )).thenAnswer((_) async => false);
+
+        final plan = await engine.runDryRun(
+          profileId: profileId,
+          sourceCalendarId: sourceCalId,
+          targetCalendarId: targetCalId,
+          syncEventName: syncName,
+        );
+
+        expect(plan.toCreate, hasLength(1), reason: 'status $status');
+      }
+    });
 
     test('occurrence creates standalone target without recurrence rule', () async {
       final srcEvent = occurrence('src-1', 'src-1@t1');
