@@ -6,6 +6,27 @@ class DatabaseProvider {
   factory DatabaseProvider() => _instance ??= DatabaseProvider._();
   DatabaseProvider._();
 
+  /// Collapses duplicate mappings for non-recurring events (NULL instance id)
+  /// keeping the newest row - it points at the target the engine last created.
+  /// Must run before [createNonRecurringUniqueIndex] or index creation fails.
+  static const dedupeNonRecurringMappings = '''
+    DELETE FROM sync_mappings
+    WHERE source_instance_id IS NULL
+      AND id NOT IN (
+        SELECT MAX(id) FROM sync_mappings
+        WHERE source_instance_id IS NULL
+        GROUP BY profile_id, source_calendar_id, source_event_id
+      )
+  ''';
+
+  /// SQLite treats NULLs as distinct in the plain UNIQUE constraint, so
+  /// non-recurring mappings (NULL instance id) need their own partial index.
+  static const createNonRecurringUniqueIndex = '''
+    CREATE UNIQUE INDEX sync_mappings_nonrecurring
+      ON sync_mappings(profile_id, source_calendar_id, source_event_id)
+      WHERE source_instance_id IS NULL
+  ''';
+
   Database? _db;
   static String? _testPath;
 
@@ -25,7 +46,7 @@ class DatabaseProvider {
     final path = join(dbPath, name);
     final db = await openDatabase(
       path,
-      version: 11,
+      version: 12,
       singleInstance: false,
       onConfigure: (db) async {
         await db.rawQuery('PRAGMA journal_mode=WAL');
@@ -86,6 +107,7 @@ class DatabaseProvider {
             acquired_at TEXT NOT NULL
           )
         ''');
+        await db.execute(createNonRecurringUniqueIndex);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -190,6 +212,10 @@ class DatabaseProvider {
         }
         if (oldVersion < 11) {
           await db.execute('ALTER TABLE sync_status ADD COLUMN error_details TEXT');
+        }
+        if (oldVersion < 12) {
+          await db.execute(dedupeNonRecurringMappings);
+          await db.execute(createNonRecurringUniqueIndex);
         }
       },
     );

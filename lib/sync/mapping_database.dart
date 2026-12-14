@@ -111,6 +111,7 @@ class MappingDatabase {
       where:
           '$_columnProfileId = ? AND $_columnSourceCalendarId = ?',
       whereArgs: [profileId, sourceCalendarId],
+      orderBy: '$_columnId DESC',
     );
     return result;
   }

@@ -201,14 +201,17 @@ class _DryRunScreenState extends State<DryRunScreen> {
           ),
           ...plan.toCreate.map((entry) {
             final source = entry.sourceEvent;
+            final adopted = entry.adoptedTargetId != null;
             final timeStr =
                 '${_formatTimestamp(entry.projectedStart)} → ${_formatTimestamp(entry.projectedEnd)}';
             return SyncPlanCard(
               type: SyncPlanEntryType.create,
               title: source.title,
               subtitle: timeStr,
-              detail: entry.projectedTitle,
-              detailLabel: 'Target event',
+              detail: adopted
+                  ? 'Existing target will be reused'
+                  : entry.projectedTitle,
+              detailLabel: adopted ? 'Adopt' : 'Target event',
             );
           }),
           const SizedBox(height: 16),

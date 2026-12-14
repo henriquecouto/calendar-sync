@@ -178,6 +178,23 @@ void main() {
       expect(rows, hasLength(2));
     });
 
+    test('non-recurring mapping keeps a single newest row', () async {
+      await insert('prof-1', 'src-1', targetEventId: 'tgt-old');
+      await insert('prof-1', 'src-1', targetEventId: 'tgt-new');
+
+      final rows = await mappingDb.listMappingsForCalendar('prof-1', 'cal-a');
+      expect(rows, hasLength(1));
+      expect(rows.first['target_event_id'], 'tgt-new');
+    });
+
+    test('listMappingsForCalendar returns the newest row first', () async {
+      await insert('prof-1', '100', sourceInstanceId: '100@t1');
+      await insert('prof-1', '100', sourceInstanceId: '100@t2');
+
+      final rows = await mappingDb.listMappingsForCalendar('prof-1', 'cal-a');
+      expect(rows.map((r) => r['source_instance_id']), ['100@t2', '100@t1']);
+    });
+
     test('same instance twice is prevented by the UNIQUE constraint', () async {
       await insert('prof-1', '100', sourceInstanceId: '100@t1');
       await insert('prof-1', '100', sourceInstanceId: '100@t1');
@@ -290,4 +307,69 @@ void main() {
       expect(await mappingDb.listMappingsForTarget('cal-none'), isEmpty);
     });
   });
+
+  group('Non-recurring uniqueness migration (v12)', () {
+    late Database raw;
+
+    setUp(() async {
+      raw = await databaseFactory.openDatabase(inMemoryDatabasePath);
+      await raw.execute('''
+        CREATE TABLE sync_mappings (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          profile_id TEXT NOT NULL DEFAULT '',
+          source_calendar_id TEXT NOT NULL,
+          source_event_id TEXT NOT NULL,
+          source_instance_id TEXT,
+          target_calendar_id TEXT NOT NULL,
+          target_event_id TEXT NOT NULL,
+          synced_at TEXT NOT NULL,
+          canonical_time TEXT,
+          UNIQUE(profile_id, source_calendar_id, source_event_id, source_instance_id)
+        )
+      ''');
+    });
+
+    tearDown(() async {
+      await raw.close();
+    });
+
+    Future<void> insertRaw(String targetId, {String? instanceId}) async {
+      await raw.insert('sync_mappings', {
+        'profile_id': 'p1',
+        'source_calendar_id': 'c1',
+        'source_event_id': 'e1',
+        'source_instance_id': instanceId,
+        'target_calendar_id': 'c2',
+        'target_event_id': targetId,
+        'synced_at': 't',
+      });
+    }
+
+    test('dedupe keeps the newest row and the index rejects a second NULL key',
+        () async {
+      await insertRaw('tgt-1');
+      await insertRaw('tgt-2');
+      await insertRaw('tgt-3');
+      await insertRaw('occ-1', instanceId: 'e1@100');
+
+      await raw.execute(DatabaseProvider.dedupeNonRecurringMappings);
+      await raw.execute(DatabaseProvider.createNonRecurringUniqueIndex);
+
+      final rows =
+          await raw.query('sync_mappings', where: 'source_instance_id IS NULL');
+      expect(rows, hasLength(1));
+      expect(rows.first['target_event_id'], 'tgt-3');
+
+      // Occurrence rows are untouched by the dedupe.
+      final occ = await raw.query('sync_mappings',
+          where: 'source_instance_id IS NOT NULL');
+      expect(occ, hasLength(1));
+
+      await expectLater(
+        insertRaw('tgt-4'),
+        throwsA(isA<DatabaseException>()),
+      );
+    });
+  });
+
 }

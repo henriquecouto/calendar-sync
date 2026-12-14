@@ -60,6 +60,16 @@ class ToCreateEntry {
   /// via the UNIQUE constraint).
   final String? staleCreatedEventId;
 
+  /// The stale mapping row's id for a repair creation. Removed explicitly
+  /// after the replacement is created, because a NULL instance id defeats
+  /// the mapping table's UNIQUE constraint.
+  final int? staleMappingId;
+
+  /// When set, an existing target event at the same slot is reused: the
+  /// execute phase records the mapping for it instead of creating a new
+  /// event.
+  final String? adoptedTargetId;
+
   const ToCreateEntry({
     required this.sourceEvent,
     this.sourceInstanceId,
@@ -69,6 +79,8 @@ class ToCreateEntry {
     required this.projectedEnd,
     this.projectedAllDay = false,
     this.staleCreatedEventId,
+    this.staleMappingId,
+    this.adoptedTargetId,
   });
 }
 
@@ -320,6 +332,30 @@ class SyncEngine {
       errors: errors,
     );
 
+    // One target listing and one mapping read per cycle, shared by adoption
+    // (during classification) and the sweep (after it). The listing range is a
+    // superset of every source occurrence's slot.
+    var targetEvents = <Event>[];
+    var targetMappings = <Map<String, Object?>>[];
+    try {
+      targetEvents = await _calendarService.listEvents(
+        targetCalendarId,
+        start: DateTime.now().subtract(sweepLookback),
+        end: DateTime.now().add(Duration(days: syncWindowDays)),
+      );
+      targetMappings = await _mappingDb.listMappingsForTarget(
+        targetCalendarId,
+      );
+    } catch (e) {
+      errors.add('target listing: $e');
+    }
+    final referencedTargetIds = targetMappings
+        .map((m) => m['target_event_id'] as String?)
+        .whereType<String>()
+        .toSet();
+
+    final claimedTargetIds = <String>{};
+
     for (final event in sourceEvents) {
       final eventId = event.eventId;
       final instanceId = event.instanceId;
@@ -343,12 +379,16 @@ class SyncEngine {
         mappings: mappings,
         copyDescription: copyDescription,
         omitSourceTitle: omitSourceTitle,
+        targetEvents: targetEvents,
+        referencedTargetIds: referencedTargetIds,
+        claimedTargetIds: claimedTargetIds,
       );
     }
 
     await _classifyTargetSweep(
       targetCalendarId: targetCalendarId,
-      syncWindowDays: syncWindowDays,
+      targetEvents: targetEvents,
+      targetMappings: targetMappings,
       sourceEvents: sourceEvents,
       toDelete: toDelete,
       errors: errors,
@@ -373,18 +413,13 @@ class SyncEngine {
   /// same-cycle creations are never swept.
   Future<void> _classifyTargetSweep({
     required String targetCalendarId,
-    required int syncWindowDays,
+    required List<Event> targetEvents,
+    required List<Map<String, Object?>> targetMappings,
     required List<Event> sourceEvents,
     required List<Map<String, Object?>> toDelete,
     required List<String> errors,
   }) async {
     try {
-      final targetEvents = await _calendarService.listEvents(
-        targetCalendarId,
-        start: DateTime.now().subtract(sweepLookback),
-        end: DateTime.now().add(Duration(days: syncWindowDays)),
-      );
-
       // Live source keys after orphan resolution: occurrences are keyed by
       // instanceId, non-recurring events (and masters) by eventId. A
       // mapping whose key is not here points at a source that no longer
@@ -401,9 +436,7 @@ class SyncEngine {
 
       final protectedIds = <String>{};
       final anyMappedIds = <String>{};
-      for (final m in await _mappingDb.listMappingsForTarget(
-        targetCalendarId,
-      )) {
+      for (final m in targetMappings) {
         final targetId = m['target_event_id'] as String?;
         if (targetId == null) continue;
         anyMappedIds.add(targetId);
@@ -448,6 +481,12 @@ class SyncEngine {
     }
   }
 
+  String _titleFingerprint(Event event, bool omitSourceTitle) {
+    return omitSourceTitle
+        ? sha256.convert(event.title.codeUnits).toString()
+        : event.title;
+  }
+
   Future<void> _classifySingle({
     required Event event,
     String? sourceInstanceId,
@@ -460,6 +499,9 @@ class SyncEngine {
     required String targetCalendarId,
     required String syncEventName,
     required List<Map<String, Object?>> mappings,
+    required List<Event> targetEvents,
+    required Set<String> referencedTargetIds,
+    required Set<String> claimedTargetIds,
     bool copyDescription = false,
     bool omitSourceTitle = false,
   }) async {
@@ -521,6 +563,7 @@ class SyncEngine {
             projectedEnd: event.endDate,
             projectedAllDay: event.isAllDay,
             staleCreatedEventId: targetEventId,
+            staleMappingId: mapping['id'] as int?,
           ));
           return;
         }
@@ -530,9 +573,7 @@ class SyncEngine {
                     targetEvent.startDate.millisecondsSinceEpoch ||
                 event.endDate.millisecondsSinceEpoch !=
                     targetEvent.endDate.millisecondsSinceEpoch;
-        final titleFingerprint = omitSourceTitle
-            ? sha256.convert(event.title.codeUnits).toString()
-            : event.title;
+        final titleFingerprint = _titleFingerprint(event, omitSourceTitle);
         final titleChanged =
             !(targetEvent.description?.contains(titleFingerprint) ?? false);
 
@@ -549,6 +590,35 @@ class SyncEngine {
         return;
       }
 
+      // Adopt an existing target for the same slot before creating a new
+      // one: instance identities are unstable, so a target created for this
+      // occurrence may already exist under a different source instance ID.
+      final fingerprint = _titleFingerprint(event, omitSourceTitle);
+      Event? adopted;
+      for (final candidate in targetEvents) {
+        if (claimedTargetIds.contains(candidate.eventId)) continue;
+        if (referencedTargetIds.contains(candidate.eventId)) continue;
+        if (candidate.startDate.millisecondsSinceEpoch !=
+            event.startDate.millisecondsSinceEpoch) {
+          continue;
+        }
+        if (candidate.endDate.millisecondsSinceEpoch !=
+            event.endDate.millisecondsSinceEpoch) {
+          continue;
+        }
+        final candidateDescription = candidate.description;
+        if (candidateDescription == null ||
+            !candidateDescription.contains(_syncMarker)) {
+          continue;
+        }
+        if (!candidateDescription.contains(fingerprint)) continue;
+        adopted = candidate;
+        break;
+      }
+      if (adopted != null) {
+        claimedTargetIds.add(adopted.eventId);
+      }
+
       toCreate.add(ToCreateEntry(
         sourceEvent: event,
         sourceInstanceId: sourceInstanceId,
@@ -557,6 +627,7 @@ class SyncEngine {
         projectedStart: event.startDate,
         projectedEnd: event.endDate,
         projectedAllDay: event.isAllDay,
+        adoptedTargetId: adopted?.eventId,
       ));
     } catch (e) {
       errors.add('$eventId: $e');
@@ -611,6 +682,26 @@ class SyncEngine {
       final eventId = event.eventId;
 
       try {
+        // Adoption reuses an existing target: only the mapping and the
+        // created-events row are recorded, no event is created.
+        if (entry.adoptedTargetId != null) {
+          await _mappingDb.insertMapping(
+            profileId: profileId,
+            sourceCalendarId: sourceCalendarId,
+            sourceEventId: eventId,
+            sourceInstanceId: entry.sourceInstanceId,
+            targetCalendarId: targetCalendarId,
+            targetEventId: entry.adoptedTargetId!,
+            syncedAt: DateTime.now().toIso8601String(),
+          );
+          await _mappingDb.insertCreatedEvent(
+            targetCalendarId,
+            entry.adoptedTargetId!,
+          );
+          synced.add(eventId);
+          continue;
+        }
+
         final targetEventId = await _calendarService.createEvent(
           targetCalendarId,
           entry.projectedTitle,
@@ -632,7 +723,11 @@ class SyncEngine {
         }
 
         // Repair creations swap a stale created-events entry for the dead
-        // target; plain creations have no stale ID.
+        // target; plain creations have no stale ID. The stale mapping row is
+        // removed explicitly for the same NULL-uniqueness reason as updates.
+        if (entry.staleMappingId != null) {
+          await _mappingDb.deleteMapping(entry.staleMappingId!);
+        }
         if (entry.staleCreatedEventId != null) {
           await _mappingDb.deleteCreatedEvent(
             targetCalendarId,
@@ -702,6 +797,15 @@ class SyncEngine {
         if (newTargetEventId == null) {
           errors.add('$eventId: failed to create replacement');
           continue;
+        }
+
+        // Remove the old mapping row explicitly: for non-recurring events the
+        // NULL instance id makes the UNIQUE constraint (and thus REPLACE)
+        // ineffective, so relying on the insert alone would leave the stale
+        // row pointing at the deleted target - the row the next lookup finds.
+        final oldMappingId = mapping['id'] as int?;
+        if (oldMappingId != null) {
+          await _mappingDb.deleteMapping(oldMappingId);
         }
 
         await _mappingDb.insertMapping(

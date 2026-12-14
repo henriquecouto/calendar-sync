@@ -68,6 +68,9 @@ void main() {
         .thenAnswer((_) async => true);
     when(() => mappingDb.releaseLock(profileId)).thenAnswer((_) async {});
 
+    // The engine removes stale mapping rows explicitly on update/repair.
+    when(() => mappingDb.deleteMapping(any())).thenAnswer((_) async {});
+
     // Target-sweep defaults: empty target listing, no mappings referencing
     // the target calendar. Tests that exercise the sweep override these.
     when(() => calendarService.listEvents(targetCalId,
@@ -344,6 +347,7 @@ void main() {
       expect(plan.toCreate, hasLength(1));
       expect(plan.toCreate.first.sourceEvent.eventId, 'src-1');
       expect(plan.toCreate.first.staleCreatedEventId, 'tgt-1');
+      expect(plan.toCreate.first.staleMappingId, 1);
     });
 
     test('target lookup error does not trigger repair', () async {
@@ -384,6 +388,60 @@ void main() {
       expect(plan.toCreate, isEmpty);
       expect(plan.toUpdate, isEmpty);
       expect(plan.errors, hasLength(1));
+    });
+
+    test('newest mapping row wins when duplicates exist', () async {
+      // Pre-migration data can hold several rows for one non-recurring key.
+      // The query returns newest-first and the lookup must use that order.
+      final srcEvent = _makeEvent('src-1',
+          end: futureEnd, start: futureEnd.subtract(const Duration(hours: 1)));
+
+      when(() => calendarService.listEvents(sourceCalId, end: any(named: 'end')))
+          .thenAnswer((_) async => [srcEvent]);
+      when(() => mappingDb.listMappingsForCalendar(profileId, sourceCalId))
+          .thenAnswer((_) async => [
+                {
+                  'id': 2,
+                  'source_event_id': 'src-1',
+                  'target_event_id': 'tgt-new',
+                  'target_calendar_id': targetCalId,
+                },
+                {
+                  'id': 1,
+                  'source_event_id': 'src-1',
+                  'target_event_id': 'tgt-old',
+                  'target_calendar_id': targetCalId,
+                },
+              ]);
+      when(() => mappingDb.isEventCreatedBySync(sourceCalId, 'src-1'))
+          .thenAnswer((_) async => false);
+      when(() => mappingDb.isEventSynced(profileId, sourceCalId, 'src-1'))
+          .thenAnswer((_) async => true);
+      when(() => calendarService.getEvent('tgt-new')).thenAnswer(
+        (_) async => Event(
+          eventId: 'tgt-new',
+          instanceId: 'tgt-new',
+          calendarId: targetCalId,
+          title: 'Busy',
+          startDate: srcEvent.startDate,
+          endDate: srcEvent.endDate,
+          description: 'Test Event\n---\n🔃 Automatically created by CalSync',
+          isAllDay: false,
+          availability: EventAvailability.busy,
+          status: EventStatus.none,
+          isRecurring: false,
+        ),
+      );
+
+      final plan = await engine.runDryRun(
+        profileId: profileId,
+        sourceCalendarId: sourceCalId,
+        targetCalendarId: targetCalId,
+        syncEventName: syncName,
+      );
+
+      expect(plan.toCreate, isEmpty);
+      verifyNever(() => calendarService.getEvent('tgt-old'));
     });
   });
 
@@ -743,6 +801,115 @@ void main() {
             isAllDay: false,
           ));
       expect(result.updated, ['src-1']);
+      // The stale mapping row is removed explicitly (NULL instance id
+      // defeats the UNIQUE constraint).
+      verify(() => mappingDb.deleteMapping(1)).called(1);
+    });
+
+    test('altered non-recurring event syncs once, not every cycle', () async {
+      final srcEvent = _makeEvent('src-1', end: end, start: start);
+
+      when(() => calendarService.listEvents(sourceCalId, end: any(named: 'end')))
+          .thenAnswer((_) async => [srcEvent]);
+      when(() => mappingDb.listMappingsForCalendar(profileId, sourceCalId))
+          .thenAnswer((_) async => [
+                {
+                  'id': 1,
+                  'source_event_id': 'src-1',
+                  'target_event_id': 'tgt-1',
+                  'target_calendar_id': targetCalId,
+                },
+              ]);
+      when(() => mappingDb.isEventCreatedBySync(sourceCalId, 'src-1'))
+          .thenAnswer((_) async => false);
+      when(() => mappingDb.isEventSynced(profileId, sourceCalId, 'src-1'))
+          .thenAnswer((_) async => true);
+      when(() => calendarService.getEvent('tgt-1')).thenAnswer(
+        (_) async => Event(
+          eventId: 'tgt-1',
+          instanceId: 'tgt-1',
+          calendarId: targetCalId,
+          title: 'Busy',
+          startDate: start,
+          endDate: end.subtract(const Duration(hours: 1)),
+          description: 'Test Event',
+          isAllDay: false,
+          availability: EventAvailability.busy,
+          status: EventStatus.none,
+          isRecurring: false,
+        ),
+      );
+      when(() => calendarService.deleteEvent('tgt-1'))
+          .thenAnswer((_) async => const CalendarDeleteResult(success: true));
+      when(() => mappingDb.deleteCreatedEvent(targetCalId, 'tgt-1'))
+          .thenAnswer((_) async {});
+      when(() => calendarService.createEvent(
+            targetCalId, syncName, start, end,
+            description: 'Test Event\n---\n🔃 Automatically created by CalSync',
+            isAllDay: false,
+          )).thenAnswer((_) async => 'tgt-2');
+      when(() => mappingDb.insertMapping(
+            profileId: profileId,
+            sourceCalendarId: sourceCalId,
+            sourceEventId: 'src-1',
+            sourceInstanceId: any(named: 'sourceInstanceId'),
+            targetCalendarId: targetCalId,
+            targetEventId: 'tgt-2',
+            syncedAt: any(named: 'syncedAt'),
+          )).thenAnswer((_) async {});
+      when(() => mappingDb.insertCreatedEvent(targetCalId, 'tgt-2'))
+          .thenAnswer((_) async {});
+
+      final first = await engine.runSync(
+        profileId: profileId,
+        sourceCalendarId: sourceCalId,
+        targetCalendarId: targetCalId,
+        syncEventName: syncName,
+      );
+      expect(first.updated, ['src-1']);
+
+      // Second cycle: the DB now holds only the new row and the new target
+      // matches the source exactly - nothing to do.
+      when(() => mappingDb.listMappingsForCalendar(profileId, sourceCalId))
+          .thenAnswer((_) async => [
+                {
+                  'id': 2,
+                  'source_event_id': 'src-1',
+                  'target_event_id': 'tgt-2',
+                  'target_calendar_id': targetCalId,
+                },
+              ]);
+      when(() => calendarService.getEvent('tgt-2')).thenAnswer(
+        (_) async => Event(
+          eventId: 'tgt-2',
+          instanceId: 'tgt-2',
+          calendarId: targetCalId,
+          title: 'Busy',
+          startDate: start,
+          endDate: end,
+          description: 'Test Event\n---\n🔃 Automatically created by CalSync',
+          isAllDay: false,
+          availability: EventAvailability.busy,
+          status: EventStatus.none,
+          isRecurring: false,
+        ),
+      );
+
+      final second = await engine.runSync(
+        profileId: profileId,
+        sourceCalendarId: sourceCalId,
+        targetCalendarId: targetCalId,
+        syncEventName: syncName,
+      );
+
+      expect(second.updated, isEmpty);
+      expect(second.synced, isEmpty);
+      // Exactly one target was ever created across both cycles.
+      verify(() => calendarService.createEvent(
+            targetCalId, syncName, start, end,
+            description: 'Test Event\n---\n🔃 Automatically created by CalSync',
+            isAllDay: false,
+          )).called(1);
     });
 
     test('update path: failed deletion defers the replacement and keeps the mapping',
@@ -961,6 +1128,7 @@ void main() {
 
       expect(result.errors, isEmpty);
       expect(result.synced, contains('src-1'));
+      verify(() => mappingDb.deleteMapping(1)).called(1);
       verify(() => mappingDb.deleteCreatedEvent(targetCalId, 'tgt-dead'))
           .called(1);
       verify(() => mappingDb.insertCreatedEvent(targetCalId, 'tgt-new'))
@@ -3347,8 +3515,7 @@ void main() {
       expect(result.synced, contains('src-1'));
     });
 
-    test('sweep listing happens before this cycle creates anything', () async {
-      final src = _makeEvent('src-1', end: futureEnd);
+    test('sweep listing happens before this cycle creates anything', () async {      final src = _makeEvent('src-1', end: futureEnd);
       when(() => calendarService.listEvents(sourceCalId,
               end: any(named: 'end')))
           .thenAnswer((_) async => [src]);
@@ -3404,6 +3571,229 @@ void main() {
               isAllDay: false,
             ),
       ]);
+    });
+
+    test('target calendar is listed once per cycle', () async {
+      when(() => calendarService.listEvents(sourceCalId,
+              end: any(named: 'end')))
+          .thenAnswer((_) async => <Event>[]);
+      when(() => mappingDb.listMappingsForCalendar(profileId, sourceCalId))
+          .thenAnswer((_) async => <Map<String, Object?>>[]);
+
+      await engine.runDryRun(
+        profileId: profileId,
+        sourceCalendarId: sourceCalId,
+        targetCalendarId: targetCalId,
+        syncEventName: syncName,
+      );
+
+      verify(() => calendarService.listEvents(
+            targetCalId,
+            start: any(named: 'start'),
+            end: any(named: 'end'),
+          )).called(1);
+      verify(() => mappingDb.listMappingsForTarget(targetCalId)).called(1);
+    });
+
+  });
+
+  group('Target adoption', () {
+    final start = DateTime.utc(2026, 6, 23, 14, 0);
+    final end = DateTime.utc(2026, 6, 23, 15, 0);
+
+    Event occurrence(String id, String instanceId,
+        {DateTime? startDate, DateTime? endDate}) {
+      return Event(
+        eventId: id,
+        instanceId: instanceId,
+        calendarId: sourceCalId,
+        title: 'Weekly Standup',
+        startDate: startDate ?? start,
+        endDate: endDate ?? end,
+        isAllDay: false,
+        isRecurring: true,
+        recurrenceRule: null,
+        availability: EventAvailability.busy,
+        status: EventStatus.none,
+      );
+    }
+
+    Event target(String id,
+        {DateTime? startDate, DateTime? endDate, String? description}) {
+      return Event(
+        eventId: id,
+        instanceId: id,
+        calendarId: targetCalId,
+        title: 'Busy',
+        startDate: startDate ?? start,
+        endDate: endDate ?? end,
+        description: description ??
+            'Weekly Standup\n---\n🔃 Automatically created by CalSync',
+        isAllDay: false,
+        availability: EventAvailability.busy,
+        status: EventStatus.none,
+        isRecurring: false,
+      );
+    }
+
+    void stubSource(List<Event> events,
+        {List<Map<String, Object?>> mappings = const []}) {
+      when(() => calendarService.listEvents(sourceCalId,
+              end: any(named: 'end')))
+          .thenAnswer((_) async => events);
+      when(() => mappingDb.listMappingsForCalendar(profileId, sourceCalId))
+          .thenAnswer((_) async => mappings);
+      when(() => mappingDb.isEventCreatedBySync(sourceCalId, any()))
+          .thenAnswer((_) async => false);
+      when(() => mappingDb.isEventSynced(profileId, sourceCalId, any(),
+              sourceInstanceId: any(named: 'sourceInstanceId')))
+          .thenAnswer((_) async => false);
+    }
+
+    void stubTargets(List<Event> events,
+        {List<Map<String, Object?>> mappings = const []}) {
+      when(() => calendarService.listEvents(targetCalId,
+              start: any(named: 'start'), end: any(named: 'end')))
+          .thenAnswer((_) async => events);
+      when(() => mappingDb.listMappingsForTarget(targetCalId))
+          .thenAnswer((_) async => mappings);
+    }
+
+    test('unmapped occurrence adopts an orphaned twin', () async {
+      stubSource([occurrence('src-1', 'src-1@t1')]);
+      stubTargets([target('tgt-1')]);
+      when(() => mappingDb.insertMapping(
+            profileId: profileId,
+            sourceCalendarId: sourceCalId,
+            sourceEventId: 'src-1',
+            sourceInstanceId: any(named: 'sourceInstanceId'),
+            targetCalendarId: targetCalId,
+            targetEventId: 'tgt-1',
+            syncedAt: any(named: 'syncedAt'),
+          )).thenAnswer((_) async {});
+      when(() => mappingDb.insertCreatedEvent(targetCalId, 'tgt-1'))
+          .thenAnswer((_) async {});
+
+      final result = await engine.runSync(
+        profileId: profileId,
+        sourceCalendarId: sourceCalId,
+        targetCalendarId: targetCalId,
+        syncEventName: syncName,
+      );
+
+      verifyNever(() => calendarService.createEvent(
+            targetCalId, any(), any(), any(),
+            description: any(named: 'description'),
+            isAllDay: any(named: 'isAllDay'),
+            location: any(named: 'location'),
+          ));
+      verify(() => mappingDb.insertMapping(
+            profileId: profileId,
+            sourceCalendarId: sourceCalId,
+            sourceEventId: 'src-1',
+            sourceInstanceId: any(named: 'sourceInstanceId'),
+            targetCalendarId: targetCalId,
+            targetEventId: 'tgt-1',
+            syncedAt: any(named: 'syncedAt'),
+          )).called(1);
+      expect(result.synced, contains('src-1'));
+    });
+
+    test('candidate referenced by a mapping is not adopted', () async {
+      stubSource([occurrence('src-1', 'src-1@t1')]);
+      stubTargets([target('tgt-1')], mappings: [
+        {'target_calendar_id': targetCalId, 'target_event_id': 'tgt-1'}
+      ]);
+
+      final plan = await engine.runDryRun(
+        profileId: profileId,
+        sourceCalendarId: sourceCalId,
+        targetCalendarId: targetCalId,
+        syncEventName: syncName,
+      );
+
+      expect(plan.toCreate, hasLength(1));
+      expect(plan.toCreate.first.adoptedTargetId, isNull);
+    });
+
+    test('marker-less event is not adopted', () async {
+      stubSource([occurrence('src-1', 'src-1@t1')]);
+      stubTargets([target('tgt-1', description: 'Weekly Standup')]);
+
+      final plan = await engine.runDryRun(
+        profileId: profileId,
+        sourceCalendarId: sourceCalId,
+        targetCalendarId: targetCalId,
+        syncEventName: syncName,
+      );
+
+      expect(plan.toCreate.first.adoptedTargetId, isNull);
+    });
+
+    test('different title is not adopted', () async {
+      stubSource([occurrence('src-1', 'src-1@t1')]);
+      stubTargets([
+        target('tgt-1',
+            description: 'Other Event\n---\n🔃 Automatically created by CalSync')
+      ]);
+
+      final plan = await engine.runDryRun(
+        profileId: profileId,
+        sourceCalendarId: sourceCalId,
+        targetCalendarId: targetCalId,
+        syncEventName: syncName,
+      );
+
+      expect(plan.toCreate.first.adoptedTargetId, isNull);
+    });
+
+    test('identical twins adopt one target each', () async {
+      stubSource([
+        occurrence('src-1', 'src-1@t1'),
+        occurrence('src-2', 'src-2@t1'),
+      ]);
+      stubTargets([target('tgt-1'), target('tgt-2')]);
+
+      final plan = await engine.runDryRun(
+        profileId: profileId,
+        sourceCalendarId: sourceCalId,
+        targetCalendarId: targetCalId,
+        syncEventName: syncName,
+      );
+
+      expect(plan.toCreate, hasLength(2));
+      final adopted = plan.toCreate
+          .map((e) => e.adoptedTargetId)
+          .whereType<String>()
+          .toSet();
+      expect(adopted, {'tgt-1', 'tgt-2'});
+    });
+
+    test('restored duplicate stops growing', () async {
+      // The occurrence's identity changed; the old mapping's target is gone
+      // and a restored copy sits at the new slot.
+      stubSource([occurrence('src-1', 'src-1@t1')], mappings: [
+        {
+          'id': 1,
+          'source_event_id': 'src-1',
+          'source_instance_id': 'src-1@t0',
+          'target_event_id': 'tgt-old',
+          'target_calendar_id': targetCalId,
+        }
+      ]);
+      stubTargets([target('tgt-restored')]);
+      when(() => calendarService.getEvent('tgt-old'))
+          .thenAnswer((_) async => null);
+
+      final plan = await engine.runDryRun(
+        profileId: profileId,
+        sourceCalendarId: sourceCalId,
+        targetCalendarId: targetCalId,
+        syncEventName: syncName,
+      );
+
+      expect(plan.toCreate, hasLength(1));
+      expect(plan.toCreate.first.adoptedTargetId, 'tgt-restored');
     });
   });
 
