@@ -1,0 +1,1 @@
+- fix: converge duplicates protected by dead mappings, persist sync errors
