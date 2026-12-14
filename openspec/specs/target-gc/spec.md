@@ -8,7 +8,7 @@ Garbage-collects target calendar events the sync engine created but no longer tr
 
 ### Requirement: Sweep unmapped sync-created target events
 
-At the end of every sync cycle, after all creates, updates, and deletions have been committed, the system SHALL list the profile's target calendar covering a lookback period through the profile's sync window and delete any listed event that carries the sync marker and is referenced by no mapping row of any profile. Marker-less events and events referenced by any profile's mapping SHALL NOT be deleted.
+At the end of every sync cycle, the system SHALL list the profile's target calendar (lookback through the sync window) and delete any event that carries the sync marker and is protected by no mapping. A mapping SHALL protect its target only while it is live - its source key appeared in this cycle's source listing or was resolved as still existing during orphan resolution - or when the target event already lies in the past. Marker-less events SHALL never be deleted.
 
 #### Scenario: Sync-adapter-restored phantom is swept
 
@@ -27,7 +27,7 @@ At the end of every sync cycle, after all creates, updates, and deletions have b
 
 #### Scenario: Mapped events are kept
 
-- **WHEN** a target event carries the sync marker and any profile's mapping row references it
+- **WHEN** a target event carries the sync marker and a live mapping row of any profile references it
 - **THEN** the sweep does not delete it
 
 #### Scenario: User-created events are never deleted
@@ -45,6 +45,21 @@ At the end of every sync cycle, after all creates, updates, and deletions have b
 - **WHEN** the cycle created or replaced a target event earlier in the same run and committed its mapping
 - **THEN** the sweep at the end of that same cycle does not delete it
 
+
+#### Scenario: Dead mapping does not protect a future target
+
+- **WHEN** a mapping references a future target event but its source occurrence no longer exists in the source listing
+- **THEN** the sweep deletes the target event, and the deletion is planned once even when orphan resolution already scheduled the same target
+
+#### Scenario: Past target with a dead mapping is kept
+
+- **WHEN** a mapping references a target event that has already ended, even if the mapping's source occurrence no longer exists
+- **THEN** the sweep does not delete it - past occurrences are never touched
+
+#### Scenario: Non-recurring source outside the window protects its target
+
+- **WHEN** a non-recurring source event is outside the listing window but is found by ID during orphan resolution and re-classified
+- **THEN** its target event is protected from the sweep by the live mapping
 ### Requirement: Sweep identification uses the description marker
 
 The sweep SHALL identify sync-created events solely by the sync marker in the event's description. The created-events tracking table SHALL NOT be used as a sweep criterion, because sync adapters may restore events under new event IDs, which the tracking table cannot match. The absence of a tracking-table row SHALL NOT protect an event from the sweep.

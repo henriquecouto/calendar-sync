@@ -92,6 +92,51 @@ void main() {
       expect(historyA.length, 20);
       expect(historyB.length, 20);
     });
+
+    test('error messages persist in error_details', () async {
+      await mappingDb.insertStatus(
+        profileId: 'prof-1', timestamp: '2026-12-14T10:00:00',
+        synced: 1, deleted: 0, skipped: 0, updated: 0, errors: 2,
+        errorMessages: ['tgt-1: failed to delete', 'target sweep: boom'],
+      );
+
+      final history = await mappingDb.getStatusHistory(profileId: 'prof-1');
+      expect(history.first['error_details'],
+          'tgt-1: failed to delete\ntarget sweep: boom');
+    });
+
+    test('error_details is null when there are no errors', () async {
+      await mappingDb.insertStatus(
+        profileId: 'prof-1', timestamp: '2026-12-14T10:00:00',
+        synced: 1, deleted: 0, skipped: 0, updated: 0, errors: 0,
+      );
+
+      final history = await mappingDb.getStatusHistory(profileId: 'prof-1');
+      expect(history.first['error_details'], isNull);
+    });
+
+    test('oversized error details are capped', () async {
+      await mappingDb.insertStatus(
+        profileId: 'prof-1', timestamp: '2026-12-14T10:00:00',
+        synced: 0, deleted: 0, skipped: 0, updated: 0, errors: 1,
+        errorMessages: ['x' * 5000],
+      );
+
+      final history = await mappingDb.getStatusHistory(profileId: 'prof-1');
+      final details = history.first['error_details'] as String;
+      expect(details.length, MappingDatabase.maxErrorDetailsLength);
+    });
+
+    test('rows written without error_details read back null', () async {
+      await db.insert('sync_status', {
+        'profile_id': 'prof-1',
+        'timestamp': '2026-12-14T09:00:00',
+        'synced': 1, 'deleted': 0, 'skipped': 0, 'updated': 0, 'errors': 1,
+      });
+
+      final history = await mappingDb.getStatusHistory(profileId: 'prof-1');
+      expect(history.first['error_details'], isNull);
+    });
   });
 
   group('Per-instance mappings', () {
@@ -201,6 +246,16 @@ void main() {
       });
 
       expect(await mappingDb.acquireLock('prof-1'), isTrue);
+    });
+
+    test('concurrent acquires yield exactly one winner', () async {
+      final results = await Future.wait([
+        mappingDb.acquireLock('prof-1'),
+        mappingDb.acquireLock('prof-1'),
+        mappingDb.acquireLock('prof-1'),
+      ]);
+
+      expect(results.where((r) => r).length, 1);
     });
   });
 

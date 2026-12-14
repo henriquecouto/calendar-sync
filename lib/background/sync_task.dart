@@ -3,6 +3,7 @@ import 'package:workmanager/workmanager.dart';
 import '../settings/profile_service.dart';
 import '../sync/mapping_database.dart';
 import '../sync/sync_engine.dart';
+import '../sync/sync_status_logger.dart';
 import '../calendar/calendar_service.dart';
 import '../permissions/permission_service.dart';
 import '../subscriptions/entitlement.dart';
@@ -72,17 +73,18 @@ void callbackDispatcher() {
             omitSourceTitle: profile.omitSourceTitle,
           );
 
-
-          await _logStatus(
-            profile.id,
-            result.synced.length,
-            result.deleted.length,
-            result.skipped.length,
-            result.updated.length,
-            result.errors.length,
+          await logSyncResult(MappingDatabase(), profile.id, result);
+        } catch (e) {
+          await MappingDatabase().insertStatus(
+            profileId: profile.id,
+            timestamp: DateTime.now().toIso8601String(),
+            synced: 0,
+            deleted: 0,
+            skipped: 0,
+            updated: 0,
+            errors: 1,
+            errorMessages: ['sync failed: $e'],
           );
-        } catch (_) {
-          await _logStatus(profile.id, 0, 0, 0, 0, 1);
         }
       }
 
@@ -91,19 +93,6 @@ void callbackDispatcher() {
 
     return true;
   });
-}
-
-Future<void> _logStatus(String profileId, int synced, int deleted, int skipped, int updated, int errors) async {
-  final db = MappingDatabase();
-  await db.insertStatus(
-    profileId: profileId,
-    timestamp: DateTime.now().toIso8601String(),
-    synced: synced,
-    deleted: deleted,
-    skipped: skipped,
-    updated: updated,
-    errors: errors,
-  );
 }
 
 Future<void> _signalDone() async {

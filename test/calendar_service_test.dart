@@ -53,4 +53,22 @@ void main() {
 
     expect(events, isEmpty);
   });
+
+  test('getEvent propagates provider errors instead of returning null',
+      () async {
+    when(() => plugin.getEvent('evt-1')).thenThrow(
+      const DeviceCalendarException(
+        errorCode: DeviceCalendarError.unknown,
+        message: 'provider failed',
+      ),
+    );
+
+    await expectLater(service.getEvent('evt-1'), throwsA(anything));
+  });
+
+  test('getEvent returns null for a genuinely absent event', () async {
+    when(() => plugin.getEvent('evt-missing')).thenAnswer((_) async => null);
+
+    expect(await service.getEvent('evt-missing'), isNull);
+  });
 }

@@ -25,7 +25,7 @@ class DatabaseProvider {
     final path = join(dbPath, name);
     final db = await openDatabase(
       path,
-      version: 10,
+      version: 11,
       singleInstance: false,
       onConfigure: (db) async {
         await db.rawQuery('PRAGMA journal_mode=WAL');
@@ -54,7 +54,8 @@ class DatabaseProvider {
             deleted INTEGER NOT NULL,
             skipped INTEGER NOT NULL,
             updated INTEGER NOT NULL,
-            errors INTEGER NOT NULL
+            errors INTEGER NOT NULL,
+            error_details TEXT
           )
         ''');
         await db.execute('''
@@ -186,6 +187,9 @@ class DatabaseProvider {
               acquired_at TEXT NOT NULL
             )
           ''');
+        }
+        if (oldVersion < 11) {
+          await db.execute('ALTER TABLE sync_status ADD COLUMN error_details TEXT');
         }
       },
     );

@@ -590,7 +590,7 @@ When an update is planned for a synced source event, the system SHALL delete the
 
 ### Requirement: Repair mapping whose target event is missing
 
-When a listed source event has a mapping whose target event no longer exists in the target calendar, the system SHALL create a new target event for the source event and replace the mapping to reference it, instead of skipping the source event. This repair applies to occurrences and non-recurring events alike.
+When a listed source event has a mapping whose target event is confirmed absent - a successful lookup returned no event - the system SHALL create a new target event for the source event and replace the mapping to reference it, instead of skipping the source event. A provider error during the lookup SHALL NOT be treated as a missing target: the system SHALL record the error and retry on a later cycle. This repair applies to occurrences and non-recurring events alike.
 
 #### Scenario: Manually removed target is recreated
 
@@ -606,3 +606,8 @@ When a listed source event has a mapping whose target event no longer exists in 
 
 - **WHEN** a mapping's target event is missing but its source event is no longer listed in the sync window
 - **THEN** the mapping is resolved by the existing orphan rules, not by the repair path
+
+#### Scenario: Provider error does not trigger repair
+
+- **WHEN** the lookup of a mapped target event fails with a provider error instead of returning no event
+- **THEN** no replacement target is created, the error is recorded, and the mapping is retried on a later cycle

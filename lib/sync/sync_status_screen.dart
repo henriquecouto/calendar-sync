@@ -47,32 +47,6 @@ class _SyncStatusScreenState extends State<SyncStatusScreen> {
     return 'Unknown profile';
   }
 
-  String _formatCounts(Map<String, Object?> entry) {
-    final synced = entry['synced'] as int;
-    final deleted = entry['deleted'] as int;
-    final updated = entry['updated'] as int;
-    final skipped = entry['skipped'] as int;
-    final errors = entry['errors'] as int;
-    final parts = <String>[];
-    if (synced > 0) parts.add('$synced synced');
-    if (updated > 0) parts.add('$updated updated');
-    if (deleted > 0) parts.add('$deleted deleted');
-    if (skipped > 0) parts.add('$skipped skipped');
-    if (errors > 0) parts.add('$errors errors');
-    if (parts.isEmpty) return 'No changes';
-    return parts.join(', ');
-  }
-
-  String _formatTimestamp(String ts) {
-    final dt = DateTime.tryParse(ts);
-    if (dt == null) return ts;
-    final h = dt.hour.toString().padLeft(2, '0');
-    final m = dt.minute.toString().padLeft(2, '0');
-    final d = dt.day.toString().padLeft(2, '0');
-    final mo = dt.month.toString().padLeft(2, '0');
-    return '$d/$mo $h:$m';
-  }
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -129,15 +103,10 @@ class _SyncStatusScreenState extends State<SyncStatusScreen> {
                               const Divider(height: 1),
                           itemBuilder: (context, index) {
                             final entry = _history[index];
-                            return ListTile(
-                              dense: true,
-                              title: Text(
-                                _formatCounts(entry),
-                                style: const TextStyle(fontSize: 14),
-                              ),
-                              subtitle: Text(
-                                '${_profileName(entry['profile_id'] as String?)} · ${_formatTimestamp(entry['timestamp'] as String)}',
-                                style: const TextStyle(fontSize: 12),
+                            return SyncHistoryTile(
+                              entry: entry,
+                              profileName: _profileName(
+                                entry['profile_id'] as String?,
                               ),
                             );
                           },
@@ -146,6 +115,81 @@ class _SyncStatusScreenState extends State<SyncStatusScreen> {
                     ],
                   ),
                 ),
+    );
+  }
+}
+
+String formatSyncCounts(Map<String, Object?> entry) {
+  final synced = entry['synced'] as int;
+  final deleted = entry['deleted'] as int;
+  final updated = entry['updated'] as int;
+  final skipped = entry['skipped'] as int;
+  final errors = entry['errors'] as int;
+  final parts = <String>[];
+  if (synced > 0) parts.add('$synced synced');
+  if (updated > 0) parts.add('$updated updated');
+  if (deleted > 0) parts.add('$deleted deleted');
+  if (skipped > 0) parts.add('$skipped skipped');
+  if (errors > 0) parts.add('$errors errors');
+  if (parts.isEmpty) return 'No changes';
+  return parts.join(', ');
+}
+
+String formatSyncTimestamp(String ts) {
+  final dt = DateTime.tryParse(ts);
+  if (dt == null) return ts;
+  final h = dt.hour.toString().padLeft(2, '0');
+  final m = dt.minute.toString().padLeft(2, '0');
+  final d = dt.day.toString().padLeft(2, '0');
+  final mo = dt.month.toString().padLeft(2, '0');
+  return '$d/$mo $h:$m';
+}
+
+/// One history row. Entries with persisted error details expand to show the
+/// messages; clean entries render as a plain tile.
+class SyncHistoryTile extends StatelessWidget {
+  final Map<String, Object?> entry;
+  final String profileName;
+
+  const SyncHistoryTile({
+    super.key,
+    required this.entry,
+    required this.profileName,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final counts = formatSyncCounts(entry);
+    final subtitle =
+        '$profileName · ${formatSyncTimestamp(entry['timestamp'] as String)}';
+    final details = entry['error_details'] as String?;
+    final hasDetails = (entry['errors'] as int) > 0 &&
+        details != null &&
+        details.isNotEmpty;
+
+    if (!hasDetails) {
+      return ListTile(
+        dense: true,
+        title: Text(counts, style: const TextStyle(fontSize: 14)),
+        subtitle: Text(subtitle, style: const TextStyle(fontSize: 12)),
+      );
+    }
+
+    return ExpansionTile(
+      dense: true,
+      title: Text(counts, style: const TextStyle(fontSize: 14)),
+      subtitle: Text(subtitle, style: const TextStyle(fontSize: 12)),
+      childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+      expandedCrossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          details,
+          style: TextStyle(
+            fontSize: 12,
+            color: Theme.of(context).colorScheme.error,
+          ),
+        ),
+      ],
     );
   }
 }

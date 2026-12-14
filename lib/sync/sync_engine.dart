@@ -349,6 +349,7 @@ class SyncEngine {
     await _classifyTargetSweep(
       targetCalendarId: targetCalendarId,
       syncWindowDays: syncWindowDays,
+      sourceEvents: sourceEvents,
       toDelete: toDelete,
       errors: errors,
     );
@@ -373,6 +374,7 @@ class SyncEngine {
   Future<void> _classifyTargetSweep({
     required String targetCalendarId,
     required int syncWindowDays,
+    required List<Event> sourceEvents,
     required List<Map<String, Object?>> toDelete,
     required List<String> errors,
   }) async {
@@ -383,15 +385,51 @@ class SyncEngine {
         end: DateTime.now().add(Duration(days: syncWindowDays)),
       );
 
-      final referencedIds = (await _mappingDb.listMappingsForTarget(
+      // Live source keys after orphan resolution: occurrences are keyed by
+      // instanceId, non-recurring events (and masters) by eventId. A
+      // mapping whose key is not here points at a source that no longer
+      // exists, so it must not protect its target.
+      final liveInstanceIds = <String>{};
+      final liveEventIds = <String>{};
+      for (final e in sourceEvents) {
+        if (e.eventId != e.instanceId) {
+          liveInstanceIds.add(e.instanceId);
+        } else {
+          liveEventIds.add(e.eventId);
+        }
+      }
+
+      final protectedIds = <String>{};
+      final anyMappedIds = <String>{};
+      for (final m in await _mappingDb.listMappingsForTarget(
         targetCalendarId,
-      ))
-          .map((m) => m['target_event_id'] as String?)
+      )) {
+        final targetId = m['target_event_id'] as String?;
+        if (targetId == null) continue;
+        anyMappedIds.add(targetId);
+        final instanceId = m['source_instance_id'] as String?;
+        final live = instanceId != null
+            ? liveInstanceIds.contains(instanceId)
+            : liveEventIds.contains(m['source_event_id']);
+        if (live) protectedIds.add(targetId);
+      }
+
+      final plannedTargetIds = toDelete
+          .map((e) => e['target_event_id'] as String?)
           .whereType<String>()
           .toSet();
 
       for (final event in targetEvents) {
-        if (referencedIds.contains(event.eventId)) {
+        // Orphan resolution already planned this target: never delete twice.
+        if (plannedTargetIds.contains(event.eventId)) {
+          continue;
+        }
+        if (protectedIds.contains(event.eventId)) {
+          continue;
+        }
+        // Past occurrences are never touched, even behind a dead mapping.
+        if (anyMappedIds.contains(event.eventId) &&
+            event.endDate.isBefore(DateTime.now())) {
           continue;
         }
         final description = event.description;

@@ -58,12 +58,12 @@ class CalendarService {
     }
   }
 
+  /// Returns null only when the event genuinely does not exist. Provider
+  /// errors are propagated so callers can defer the work instead of
+  /// mistaking a failed lookup for an absent event (which the repair path
+  /// would turn into a duplicate).
   Future<Event?> getEvent(String eventId) async {
-    try {
-      return await _plugin.getEvent(eventId);
-    } on DeviceCalendarException {
-      return null;
-    }
+    return await _plugin.getEvent(eventId);
   }
 
   Future<CalendarDeleteResult> deleteEvent(String eventId) async {

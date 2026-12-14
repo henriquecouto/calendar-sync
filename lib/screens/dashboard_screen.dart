@@ -4,6 +4,7 @@ import '../settings/profile_service.dart';
 import '../calendar/calendar_service.dart';
 import '../sync/mapping_database.dart';
 import '../sync/sync_engine.dart';
+import '../sync/sync_status_logger.dart';
 import '../sync/sync_status_screen.dart';
 import '../sync/dry_run_screen.dart';
 import '../background/sync_scheduler.dart';
@@ -112,15 +113,7 @@ class _DashboardScreenState extends State<DashboardScreen>
     );
 
 
-    await _mappingDb.insertStatus(
-      profileId: profile.id,
-      timestamp: DateTime.now().toIso8601String(),
-      synced: result.synced.length,
-      deleted: result.deleted.length,
-      skipped: result.skipped.length,
-      updated: result.updated.length,
-      errors: result.errors.length,
-    );
+    await logSyncResult(_mappingDb, profile.id, result);
 
     _load();
   }

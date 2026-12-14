@@ -22,6 +22,11 @@ class MappingDatabase {
   static const _statusSkipped = 'skipped';
   static const _statusErrors = 'errors';
   static const _statusUpdated = 'updated';
+  static const _statusErrorDetails = 'error_details';
+
+  /// Diagnostics are capped so a pathological cycle cannot bloat a history
+  /// row; the history keeps 20 rows per profile.
+  static const maxErrorDetailsLength = 2000;
 
   static const _createdEventsTable = 'sync_created_events';
   static const _ceCalendarId = 'calendar_id';
@@ -127,8 +132,12 @@ class MappingDatabase {
     required int skipped,
     required int updated,
     required int errors,
+    List<String> errorMessages = const [],
   }) async {
     final db = await database;
+    final details = errorMessages.isEmpty
+        ? null
+        : errorMessages.join('\n');
     await db.insert(_statusTable, {
       _statusProfileId: profileId,
       _statusTimestamp: timestamp,
@@ -137,6 +146,11 @@ class MappingDatabase {
       _statusSkipped: skipped,
       _statusUpdated: updated,
       _statusErrors: errors,
+      _statusErrorDetails: details == null
+          ? null
+          : (details.length > maxErrorDetailsLength
+              ? details.substring(0, maxErrorDetailsLength)
+              : details),
     });
     final count = (await db.rawQuery(
             'SELECT COUNT(*) AS cnt FROM $_statusTable WHERE $_statusProfileId = ?',
@@ -239,28 +253,52 @@ class MappingDatabase {
   /// caller may run the profile's sync cycle, false when a fresh lock is
   /// held by another run (foreground, periodic, or reactive). A lock older
   /// than [lockStaleness] is treated as abandoned and is forced.
+  ///
+  /// Atomic: the insert only wins when no row exists, and the stale path is
+  /// a compare-and-swap on the observed timestamp, so two runs racing on
+  /// the same profile cannot both proceed.
   Future<bool> acquireLock(String profileId) async {
     final db = await database;
     final now = DateTime.now();
+    final nowIso = now.toIso8601String();
+
+    final inserted = await db.insert(
+      _locksTable,
+      {_lockProfileId: profileId, _lockAcquiredAt: nowIso},
+      conflictAlgorithm: ConflictAlgorithm.ignore,
+    );
+    if (inserted != 0) return true;
+
     final existing = await db.query(
       _locksTable,
       where: '$_lockProfileId = ?',
       whereArgs: [profileId],
       limit: 1,
     );
-    if (existing.isNotEmpty) {
-      final acquiredAt =
-          DateTime.tryParse(existing.first[_lockAcquiredAt] as String? ?? '');
-      if (acquiredAt != null && now.difference(acquiredAt) < lockStaleness) {
-        return false;
-      }
+    if (existing.isEmpty) {
+      // Released between the insert attempt and this read: retry once.
+      final retried = await db.insert(
+        _locksTable,
+        {_lockProfileId: profileId, _lockAcquiredAt: nowIso},
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
+      return retried != 0;
     }
-    await db.insert(
+
+    final acquiredAtRaw =
+        existing.first[_lockAcquiredAt] as String? ?? '';
+    final acquiredAt = DateTime.tryParse(acquiredAtRaw);
+    final fresh =
+        acquiredAt != null && now.difference(acquiredAt) < lockStaleness;
+    if (fresh) return false;
+
+    final forced = await db.update(
       _locksTable,
-      {_lockProfileId: profileId, _lockAcquiredAt: now.toIso8601String()},
-      conflictAlgorithm: ConflictAlgorithm.replace,
+      {_lockAcquiredAt: nowIso},
+      where: '$_lockProfileId = ? AND $_lockAcquiredAt = ?',
+      whereArgs: [profileId, acquiredAtRaw],
     );
-    return true;
+    return forced > 0;
   }
 
   /// Releases the sync lock for [profileId] after a run completes (or

@@ -345,6 +345,46 @@ void main() {
       expect(plan.toCreate.first.sourceEvent.eventId, 'src-1');
       expect(plan.toCreate.first.staleCreatedEventId, 'tgt-1');
     });
+
+    test('target lookup error does not trigger repair', () async {
+      final srcEvent = _makeEvent('src-1',
+          end: futureEnd, start: futureEnd.subtract(const Duration(hours: 1)));
+
+      when(() => calendarService.listEvents(sourceCalId, end: any(named: 'end')))
+          .thenAnswer((_) async => [srcEvent]);
+      when(() => mappingDb.listMappingsForCalendar(profileId, sourceCalId)).thenAnswer(
+        (_) async => [
+          {
+            'id': 1,
+            'source_event_id': 'src-1',
+            'target_event_id': 'tgt-1',
+            'target_calendar_id': targetCalId,
+          },
+        ],
+      );
+      when(() => mappingDb.isEventCreatedBySync(sourceCalId, 'src-1'))
+          .thenAnswer((_) async => false);
+      when(() => mappingDb.isEventSynced(profileId, sourceCalId, 'src-1'))
+          .thenAnswer((_) async => true);
+      when(() => calendarService.getEvent('tgt-1')).thenThrow(
+        const DeviceCalendarException(
+          errorCode: DeviceCalendarError.unknown,
+          message: 'provider failed',
+        ),
+      );
+
+      final plan = await engine.runDryRun(
+        profileId: profileId,
+        sourceCalendarId: sourceCalId,
+        targetCalendarId: targetCalId,
+        syncEventName: syncName,
+      );
+
+      // An error is not evidence of absence: no replacement is planned.
+      expect(plan.toCreate, isEmpty);
+      expect(plan.toUpdate, isEmpty);
+      expect(plan.errors, hasLength(1));
+    });
   });
 
   group('All-day event sync', () {
@@ -2979,11 +3019,11 @@ void main() {
       expect(lookback, lessThan(const Duration(days: 31)));
     });
 
-    test('event mapped by another profile is kept', () async {
+    test('event mapped by a live mapping is kept', () async {
       final live = targetEventWithDescription('tgt-live', 'T\n---\n$marker');
       when(() => calendarService.listEvents(sourceCalId,
               end: any(named: 'end')))
-          .thenAnswer((_) async => <Event>[]);
+          .thenAnswer((_) async => [_makeEvent('src-live', end: futureEnd)]);
       when(() => mappingDb.listMappingsForCalendar(profileId, sourceCalId))
           .thenAnswer((_) async => <Map<String, Object?>>[]);
       when(() => calendarService.listEvents(targetCalId,
@@ -2993,6 +3033,8 @@ void main() {
           (_) async => [
                 {
                   'profile_id': 'other-profile',
+                  'source_event_id': 'src-live',
+                  'source_instance_id': null,
                   'target_calendar_id': targetCalId,
                   'target_event_id': 'tgt-live',
                 }
@@ -3006,6 +3048,173 @@ void main() {
       );
 
       expect(plan.toDelete, isEmpty);
+    });
+
+    test('future target protected only by a dead mapping is swept', () async {
+      // The mapping comes from another profile, so this profile's orphan
+      // resolution never touches it - under the old rule it protected the
+      // duplicate forever.
+      final leftover =
+          targetEventWithDescription('tgt-leftover', 'Old\n---\n$marker');
+      when(() => calendarService.listEvents(sourceCalId,
+              end: any(named: 'end')))
+          .thenAnswer((_) async => <Event>[]);
+      when(() => mappingDb.listMappingsForCalendar(profileId, sourceCalId))
+          .thenAnswer((_) async => <Map<String, Object?>>[]);
+      when(() => calendarService.listEvents(targetCalId,
+              start: any(named: 'start'), end: any(named: 'end')))
+          .thenAnswer((_) async => [leftover]);
+      when(() => mappingDb.listMappingsForTarget(targetCalId)).thenAnswer(
+          (_) async => [
+                {
+                  'profile_id': 'other-profile',
+                  'source_event_id': 'src-gone',
+                  'source_instance_id': 'src-gone@t1',
+                  'target_calendar_id': targetCalId,
+                  'target_event_id': 'tgt-leftover',
+                }
+              ]);
+
+      final plan = await engine.runDryRun(
+        profileId: profileId,
+        sourceCalendarId: sourceCalId,
+        targetCalendarId: targetCalId,
+        syncEventName: syncName,
+      );
+
+      expect(plan.toDelete, hasLength(1));
+      expect(plan.toDelete.first['sweep'], isTrue);
+      expect(plan.toDelete.first['target_event_id'], 'tgt-leftover');
+    });
+
+    test('past target behind a dead mapping is kept', () async {
+      final old =
+          targetEventWithDescription('tgt-old', 'T\n---\n$marker',
+              endDate: oldEnd);
+      when(() => calendarService.listEvents(sourceCalId,
+              end: any(named: 'end')))
+          .thenAnswer((_) async => <Event>[]);
+      when(() => mappingDb.listMappingsForCalendar(profileId, sourceCalId))
+          .thenAnswer((_) async => <Map<String, Object?>>[]);
+      when(() => calendarService.listEvents(targetCalId,
+              start: any(named: 'start'), end: any(named: 'end')))
+          .thenAnswer((_) async => [old]);
+      when(() => mappingDb.listMappingsForTarget(targetCalId)).thenAnswer(
+          (_) async => [
+                {
+                  'profile_id': 'other-profile',
+                  'source_event_id': 'src-gone',
+                  'source_instance_id': 'src-gone@t1',
+                  'target_calendar_id': targetCalId,
+                  'target_event_id': 'tgt-old',
+                }
+              ]);
+
+      final plan = await engine.runDryRun(
+        profileId: profileId,
+        sourceCalendarId: sourceCalId,
+        targetCalendarId: targetCalId,
+        syncEventName: syncName,
+      );
+
+      expect(plan.toDelete, isEmpty);
+    });
+
+    test('non-recurring source resolved as existing protects its target',
+        () async {
+      final tgt = targetEventWithDescription('tgt-1', 'Test Event\n---\n$marker');
+      when(() => calendarService.listEvents(sourceCalId,
+              end: any(named: 'end')))
+          .thenAnswer((_) async => <Event>[]);
+      when(() => mappingDb.listMappingsForCalendar(profileId, sourceCalId))
+          .thenAnswer((_) async => [
+                {
+                  'id': 1,
+                  'source_event_id': 'src-1',
+                  'source_instance_id': null,
+                  'target_event_id': 'tgt-1',
+                  'target_calendar_id': targetCalId,
+                },
+              ]);
+      when(() => calendarService.getEvent('tgt-1'))
+          .thenAnswer((_) async => tgt);
+      when(() => calendarService.getEvent('src-1')).thenAnswer(
+          (_) async => _makeEvent('src-1', end: futureEnd));
+      when(() => mappingDb.isEventCreatedBySync(sourceCalId, 'src-1'))
+          .thenAnswer((_) async => false);
+      when(() => mappingDb.isEventSynced(
+        profileId,
+        sourceCalId,
+        'src-1',
+        sourceInstanceId: any(named: 'sourceInstanceId'),
+      )).thenAnswer((_) async => true);
+      when(() => calendarService.listEvents(targetCalId,
+              start: any(named: 'start'), end: any(named: 'end')))
+          .thenAnswer((_) async => [tgt]);
+      when(() => mappingDb.listMappingsForTarget(targetCalId)).thenAnswer(
+          (_) async => [
+                {
+                  'profile_id': profileId,
+                  'source_event_id': 'src-1',
+                  'source_instance_id': null,
+                  'target_calendar_id': targetCalId,
+                  'target_event_id': 'tgt-1',
+                }
+              ]);
+
+      final plan = await engine.runDryRun(
+        profileId: profileId,
+        sourceCalendarId: sourceCalId,
+        targetCalendarId: targetCalId,
+        syncEventName: syncName,
+      );
+
+      expect(plan.toDelete, isEmpty);
+    });
+
+    test('orphan-planned target is not swept twice', () async {
+      final tgt = targetEventWithDescription('tgt-1', 'Weekly Standup\n---\n$marker');
+      when(() => calendarService.listEvents(sourceCalId,
+              end: any(named: 'end')))
+          .thenAnswer((_) async => <Event>[]);
+      when(() => mappingDb.listMappingsForCalendar(profileId, sourceCalId))
+          .thenAnswer((_) async => [
+                {
+                  'id': 1,
+                  'source_event_id': 'src-1',
+                  'source_instance_id': 'src-1@t1',
+                  'target_event_id': 'tgt-1',
+                  'target_calendar_id': targetCalId,
+                },
+              ]);
+      when(() => calendarService.getEvent('tgt-1'))
+          .thenAnswer((_) async => tgt);
+      when(() => calendarService.getEvent('src-1'))
+          .thenAnswer((_) async => _makeEvent('src-1', end: futureEnd));
+      when(() => calendarService.listEvents(targetCalId,
+              start: any(named: 'start'), end: any(named: 'end')))
+          .thenAnswer((_) async => [tgt]);
+      when(() => mappingDb.listMappingsForTarget(targetCalId)).thenAnswer(
+          (_) async => [
+                {
+                  'profile_id': profileId,
+                  'source_event_id': 'src-1',
+                  'source_instance_id': 'src-1@t1',
+                  'target_calendar_id': targetCalId,
+                  'target_event_id': 'tgt-1',
+                }
+              ]);
+
+      final plan = await engine.runDryRun(
+        profileId: profileId,
+        sourceCalendarId: sourceCalId,
+        targetCalendarId: targetCalId,
+        syncEventName: syncName,
+      );
+
+      expect(plan.toDelete, hasLength(1));
+      expect(plan.toDelete.first['id'], 1);
+      expect(plan.toDelete.first['sweep'], isNull);
     });
 
     test('marker-less user event is never swept', () async {
